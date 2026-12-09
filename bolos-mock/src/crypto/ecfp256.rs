@@ -50,7 +50,7 @@ impl PublicKey {
     pub fn compress(&mut self) -> Result<(), Error> {
         match self.curve {
             Curve::Secp256K1 => {
-                let point = k256::EncodedPoint::from_bytes(&self.data[..self.len]).unwrap();
+                let point = k256::Sec1Point::from_bytes(&self.data[..self.len]).unwrap();
                 let compressed = point.compress();
 
                 self.len = 33;
@@ -58,7 +58,7 @@ impl PublicKey {
                 Ok(())
             }
             Curve::Secp256R1 => {
-                let point = p256::EncodedPoint::from_bytes(&self.data[..self.len]).unwrap();
+                let point = p256::Sec1Point::from_bytes(&self.data[..self.len]).unwrap();
                 let compressed = point.compress();
 
                 self.len = 33;
@@ -94,57 +94,44 @@ pub struct SecretKey<const B: usize> {
 }
 
 impl<const B: usize> SecretKey<B> {
-    fn rng8(path: BIP32Path<B>) -> rand_chacha8::ChaCha8Rng {
-        use rand_chacha8::rand_core::SeedableRng;
+    /// RNG seeded with the path, so a path always gets the same key
+    fn rng(path: BIP32Path<B>) -> rand_chacha::ChaCha8Rng {
+        use rand_chacha::rand_core::SeedableRng;
 
-        let mut seed = [0; 32 / 4];
-        for (i, c) in path.components().iter().enumerate().take(32 / 4) {
-            seed[i] = *c;
+        let mut seed = [0u8; 32];
+        for (chunk, c) in seed.chunks_exact_mut(4).zip(path.components()) {
+            chunk.copy_from_slice(&c.to_ne_bytes());
         }
 
-        let seed: [u8; 32] = unsafe { std::mem::transmute(seed) };
-
-        rand_chacha8::ChaCha8Rng::from_seed(seed)
-    }
-
-    fn rng7(path: BIP32Path<B>) -> rand_chacha7::ChaCha8Rng {
-        use rand_chacha7::rand_core::SeedableRng;
-
-        let mut seed = [0; 32 / 4];
-        for (i, c) in path.components().iter().enumerate().take(32 / 4) {
-            seed[i] = *c;
-        }
-
-        let seed: [u8; 32] = unsafe { std::mem::transmute(seed) };
-
-        rand_chacha7::ChaCha8Rng::from_seed(seed)
+        rand_chacha::ChaCha8Rng::from_seed(seed)
     }
 
     pub fn new(_: Mode, curve: Curve, path: BIP32Path<B>) -> Self {
-        let bytes = match curve {
-            Curve::Secp256K1 => {
-                let secret = k256::ecdsa::SigningKey::random(&mut Self::rng8(path));
+        use rand_chacha::rand_core::RngCore;
 
-                *secret.to_bytes().as_ref()
-            }
-            Curve::Secp256R1 => {
-                let secret = p256::ecdsa::SigningKey::random(&mut Self::rng8(path));
+        let mut rng = Self::rng(path);
+        let mut bytes = [0u8; 32];
 
-                *secret.to_bytes().as_ref()
-            }
-            Curve::Ed25519 => {
-                use rand_chacha7::rand_core::RngCore;
-                let mut rng = Self::rng7(path);
-                let mut bytes = [0u8; 32];
-                rng.fill_bytes(&mut bytes);
-                let secret = ed25519_dalek::SigningKey::from_bytes(&bytes);
+        //draw 32 bytes at a time until they are a valid secret for the curve
+        //
+        //the secret is taken straight from the RNG rather than from the curve
+        //crates' own key generation, so the keys don't change with their version
+        loop {
+            rng.fill_bytes(&mut bytes);
 
-                secret.to_bytes()
+            let valid = match curve {
+                Curve::Secp256K1 => k256::ecdsa::SigningKey::from_slice(&bytes).is_ok(),
+                Curve::Secp256R1 => p256::ecdsa::SigningKey::from_slice(&bytes).is_ok(),
+                Curve::Ed25519 => true,
+                Curve::Stark256 => {
+                    panic!("invalid curve passed to ecfp256 new")
+                }
+            };
+
+            if valid {
+                break;
             }
-            Curve::Stark256 => {
-                panic!("invalid curve passed to ecfp256 new")
-            }
-        };
+        }
 
         Self { curve, bytes }
     }
@@ -160,7 +147,7 @@ impl<const B: usize> SecretKey<B> {
 
                 let public = secret.verifying_key();
                 //when we encode we don't compress the point right away
-                let uncompressed_point = public.to_encoded_point(false);
+                let uncompressed_point = public.to_sec1_point(false);
                 let uncompressed_point = uncompressed_point.as_bytes();
 
                 let mut bytes = [0; 65];
@@ -173,7 +160,7 @@ impl<const B: usize> SecretKey<B> {
 
                 let public = secret.verifying_key();
                 //when we encode we don't compress the point right away
-                let uncompressed_point = public.to_encoded_point(false);
+                let uncompressed_point = public.to_sec1_point(false);
                 let uncompressed_point = uncompressed_point.as_ref();
 
                 let mut bytes = [0; 65];
@@ -235,7 +222,7 @@ impl<const B: usize> SecretKey<B> {
             Curve::Secp256K1 => {
                 use k256::ecdsa::{signature::Signer, Signature};
 
-                let secret = k256::ecdsa::SigningKey::from_bytes((&self.bytes[..]).into()).unwrap();
+                let secret = k256::ecdsa::SigningKey::from_slice(&self.bytes[..]).unwrap();
 
                 let sig: Signature = secret.sign(data);
                 let sig = sig.to_der();
@@ -247,7 +234,7 @@ impl<const B: usize> SecretKey<B> {
             Curve::Secp256R1 => {
                 use p256::ecdsa::{signature::Signer, Signature};
 
-                let secret = p256::ecdsa::SigningKey::from_bytes((&self.bytes[..]).into()).unwrap();
+                let secret = p256::ecdsa::SigningKey::from_slice(&self.bytes[..]).unwrap();
                 let sig: Signature = secret.sign(data);
                 let sig = sig.to_der();
                 let sig = sig.as_ref();
@@ -319,5 +306,67 @@ mod tests {
 
         assert_eq!(sign_len(Curve::Ed25519, 64), 64);
         assert_eq!(sign_len(Curve::Ed25519, 100), 64);
+    }
+
+    fn hex(bytes: &[u8]) -> std::string::String {
+        bytes.iter().map(|b| std::format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    //actual signing is too slow under miri
+    #[cfg_attr(miri, ignore)]
+    fn keys_and_signatures_are_stable() {
+        //apps compare against keys and signatures made by this mock,
+        //so they must stay the same when the crypto crates are updated
+        //
+        //(curve, path, public key, signature of MSG)
+        let vectors: [(Curve, [u32; 5], &str, &str); 6] = [
+            (
+                Curve::Secp256K1,
+                [0x8000_002c, 0x8000_0000, 0x8000_0000, 0, 0],
+                "045f091ad499b1cfd8f87e8c6ef89f88910c51903dc31aa2e54d1940c30b478374d5402fe0d381a5a27496b55f7d0b9208beaf7957b3eee7b5842a9bff9e312acd",
+                "30440220555343ce5d17c61152e97c7e7f89ae7c1ac7d315b11a43636963efe97595011b0220171d9d75904dd90a545dcddefd6c24ea5c1a517f7174dbef194674ee40d18c9c",
+            ),
+            (
+                Curve::Secp256K1,
+                [0x8000_002c, 0x8000_2328, 0x8000_0000, 0, 5],
+                "04de6b36ce06e40ef3e8e5b2454b1944ea5ad77e543970304747e0a2d0d7a9dd4e5e2608cc03804695dc1f6a4107b2a23d8038d2d2ede3de5a21a559178bc0c81b",
+                "3044022056baa74b8914a1635b8313ec5b9ca0da0f16945fa0d09ae9d94b191a68bec565022075733bb3d3046b5fce2bdde9959dac5c0ef416636b60d80e3cba950ecd90e6a2",
+            ),
+            (
+                Curve::Secp256R1,
+                [0x8000_002c, 0x8000_0000, 0x8000_0000, 0, 0],
+                "048cb2975b8db75704cfdf76a81db4cea10bc6a579a097fa95dd4243882f4a96728ef173db338071f71f87f10914da667f504ad99f38a0b8199d2c8fa0e600b8a6",
+                "304502207ca86a148a97fabad0cc0db2faaebd7c6279a127b412d8f957327262995106c7022100ba0bc7ee8e7ac0f2c3d13ce15fa5b23cbf56c59f392f393e928059208710a14f",
+            ),
+            (
+                Curve::Secp256R1,
+                [0x8000_002c, 0x8000_2328, 0x8000_0000, 0, 5],
+                "04cbdce8636be627509315287d3f75e9e35a1d7dafcad919a02c1358f83ff3ba0e74ef23e73e524e460abe03cf146d42f8025f04262e2d49321e8b741d6bee1970",
+                "304402203625b41e68faea0b0490bbfe28ddd20c65c62c575c024b1bcdd4a317be54cf8502206ef4d38743c880a58f0e8eec5325d742d0bb5a22b4658a2442da72ce76682199",
+            ),
+            (
+                Curve::Ed25519,
+                [0x8000_002c, 0x8000_0000, 0x8000_0000, 0, 0],
+                "4dc157a747234d5ef36dd0072a053375e74f9f94a77a730ba602839e0f45368f",
+                "19416702c5e366cd5dfc7ac5d1a28ddc99eaf54f27dc874813d461aa3f22a6ad2f90364ba9eec85fd06958bb663ca3fa824f9f08401f0ef940d9faf19a68fa08",
+            ),
+            (
+                Curve::Ed25519,
+                [0x8000_002c, 0x8000_2328, 0x8000_0000, 0, 5],
+                "a96f9f089a1d4d332c6eb78f5d02db1b12b7831640233b475666216a27111284",
+                "e61f4b620cb9b5e24de9e0e5a0b61a20d5e44c75b0dbc75b918e1298a2bec1e823e6016fec8bab37d85b99bdd4ff48d0a5f2c6924c40a1729106cd64a54b7d01",
+            ),
+        ];
+
+        for (curve, path, public, signature) in vectors {
+            let sk: SecretKey<5> =
+                SecretKey::new(Mode::BIP32, curve, BIP32Path::new(path).unwrap());
+            assert_eq!(hex(sk.public().unwrap().as_ref()), public);
+
+            let mut out = [0; 100];
+            let (_, len) = sk.sign::<Sha256>(MSG, &mut out).unwrap();
+            assert_eq!(hex(&out[..len]), signature);
+        }
     }
 }
